@@ -158,3 +158,23 @@ model Supervisor {
   status      String   @default("نشط")
   createdAt   DateTime @default(now())
 }
+model ServiceType {
+  id          String   @id @default(cuid())
+  name        String   // قفل الكتروني
+  slug        String   @unique // electronic-lock
+  price       Int      // 15000
+  description String?
+  icon        String?  // 🔒
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+}
+model Country {
+  id             String   @id @default(cuid())
+  code           String   @unique
+  name           String
+  currencyCode   String
+  currencySymbol String
+  cities         String
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+}
