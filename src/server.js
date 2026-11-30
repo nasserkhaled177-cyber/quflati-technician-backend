@@ -7,6 +7,7 @@ const fs = require("fs")
 const { PrismaClient } = require("@prisma/client")
 const jwt = require("jsonwebtoken")
 const authRoutes = require("./routes/authRoutes")
+const { getCurrency, getCountry } = require("./config/countries")
 const app = express()
 const prisma = new PrismaClient()
 const PORT = process.env.PORT || 3002
@@ -17,27 +18,16 @@ app.use(express.json())
 app.use(express.urlencoded({ extended: true }))
 
 // --- Scope Helper: فلترة حسب الدولة والمحافظة ---
-// الادمن: بدون query = يشوف الكل
-// المشرف: يرسل ?countryCode=YE&province=عدن = يشوف محافظته بس
+// القاعدة: الفلترة دولة + مدينة فقط - الكل يسحب من هنا
 function buildScope(req){
-  const { countryCode, province, city, country } = req.query || {};
+  const { countryCode, city, country } = req.query || {};
   const where = {};
   if(countryCode) where.countryCode = String(countryCode);
   else if(country) where.countryCode = String(country);
-  if(province) where.province = String(province);
-  else if(city) where.province = String(city);
+  if(city) where.city = String(city);
   return where;
 }
-function buildTechnicianScope(req){
-  const { countryCode, province, city, country } = req.query || {};
-  const where = {};
-  if(countryCode) where.countryCode = String(countryCode);
-  else if(country) where.countryCode = String(country);
-  if(province) where.province = String(province);
-  else if(city) where.city = String(city);
-  return where;
-}
-
+function buildTechnicianScope(req){ return buildScope(req); }
 
 const storage = multer.diskStorage({
   destination: (req,file,cb)=> {
@@ -79,7 +69,10 @@ function authRequired(req, res, next){
 // ===== 1. الطلبات =====
 app.post("/api/installation-requests", authRequired, upload.array("media", 10), async (req,res)=>{
   try{
-    const { city, address, googleLink, latitude, longitude, note, paymentMethod, type, countryCode, province, country } = req.body
+    const { city, address, googleLink, latitude, longitude, note, paymentMethod, type, countryCode, country } = req.body
+    const finalCountryCode = countryCode || country || req.user.countryCode || "YE"
+    const finalCity = city || req.user.city || "عدن"
+    const { currencyCode, currencySymbol } = getCurrency(finalCountryCode)
     const realName = req.user.name
     const realPhone = req.user.phone
     const realEmail = req.user.email || null
@@ -91,9 +84,10 @@ app.post("/api/installation-requests", authRequired, upload.array("media", 10), 
         orderNumber,
         customerName: realName,
         customerPhone: realPhone,
-        city, address, googleLink,
-        countryCode: countryCode || country || "YE",
-        province: province || city || "عدن",
+        city: finalCity, address, googleLink,
+        countryCode: finalCountryCode,
+        currencyCode, currencySymbol,
+        customerId: req.user.id,
         latitude: parseFloat(latitude),
         longitude: parseFloat(longitude),
         note, paymentMethod, type,
@@ -109,7 +103,7 @@ app.get("/api/requests", async (req,res)=>{ try{ const where = buildScope(req); 
 app.get("/api/technician/requests", async (req,res)=>{
   const { lat, lng, radius=50 } = req.query
   const scope = buildScope(req)
-  const all = await prisma.installationRequest.findMany({ where:{ status:"جارية", ...scope }, orderBy:{ createdAt:"desc" } })
+  const all = await prisma.installationRequest.findMany({ where:{ status:{ in:["جديد","جارية"] }, ...scope }, orderBy:{ createdAt:"desc" } })
   const filtered = all.map(r=>{
     if(!lat || !lng) return { ...r, distance: "قريب" }
     const d = getDistance(parseFloat(lat), parseFloat(lng), r.latitude, r.longitude)
@@ -225,31 +219,8 @@ app.get("/api/technicians/locations", async (req,res)=>{
   res.json(fixed)
 })
 // الفني يرسل موقعه كل 30 ثانية
-app.patch("/api/technicians/:id/location", async (req,res)=>{
-  const { id } = req.params
-  const { lat, lng, latitude, longitude, isAvailable, status } = req.body
-  const finalLat = lat ?? latitude
-  const finalLng = lng ?? longitude
-  try{
-    const current = await prisma.technician.findUnique({ where:{ id }, select:{ locationLocked:true, countryCode:true, province:true, city:true } })
-    const data = {
-      lat: finalLat ? parseFloat(finalLat) : undefined,
-      lng: finalLng ? parseFloat(finalLng) : undefined,
-      isOnline: isAvailable !== undefined ? !!isAvailable : undefined,
-      status: status || (isAvailable === false ? "غير متاح" : "متاح"),
-      lastLocationAt: (finalLat && finalLng) ? new Date() : undefined,
-      lastSeenAt: new Date(),
-    }
-    // لو الدولة مقفلة، لا تغيرها أبداً - حتى لو سافر الفني
-    if(!current?.locationLocked){
-      if(req.body.countryCode) data.countryCode = req.body.countryCode
-      if(req.body.province || req.body.city) data.province = req.body.province || req.body.city
-      if(req.body.city) data.city = req.body.city
-    }
-    const updated = await prisma.technician.update({ where:{ id }, data })
-    res.json({ ok:true, technician: { id: updated.id, lat: updated.lat, lng: updated.lng, status: updated.status, lastLocationAt: updated.lastLocationAt } })
-  }catch(e){ res.status(500).json({ error: e.message }) }
-})
+
+    // مقفول نهائيا: ارسال الموقع ما يغير دولة ولا مدينة ولا عملة
 // تجميد / تنشيط من الأدمن
 app.patch("/api/technicians/:id/status", async (req,res)=>{
   const { id } = req.params
