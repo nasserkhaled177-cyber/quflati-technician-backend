@@ -55,7 +55,7 @@ function authRequired(req, res, next){
   try{
     const decoded = jwt.verify(token, process.env.JWT_SECRET || "quflati-secret-change-me");
     // ندعم كل أشكال التوكن: id / userId / _id
-    const tokenCountryCode = decoded.countryCode || decoded.country || "YE"
+    const tokenCountryCode = decoded.countryCode || decoded.country || getCountry().code
     const countryInfo = getCountry(tokenCountryCode)
     req.user = {
       id: decoded.id || decoded.userId || decoded._id,
