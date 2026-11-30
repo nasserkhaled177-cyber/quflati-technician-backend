@@ -55,11 +55,17 @@ function authRequired(req, res, next){
   try{
     const decoded = jwt.verify(token, process.env.JWT_SECRET || "quflati-secret-change-me");
     // ندعم كل أشكال التوكن: id / userId / _id
+    const tokenCountryCode = decoded.countryCode || decoded.country || "YE"
+    const countryInfo = getCountry(tokenCountryCode)
     req.user = {
       id: decoded.id || decoded.userId || decoded._id,
       name: decoded.name || decoded.customerName || decoded.username,
       phone: decoded.phone || decoded.customerPhone || decoded.mobile,
       email: decoded.email,
+      countryCode: tokenCountryCode,
+      city: decoded.city || countryInfo.cities[0],
+      currencyCode: countryInfo.currencyCode,
+      currencySymbol: countryInfo.currencySymbol,
     };
     if(!req.user.id || !req.user.name) return res.status(401).json({ success:false, error: "التوكن ناقص بيانات العميل" });
     next();
@@ -70,9 +76,11 @@ function authRequired(req, res, next){
 app.post("/api/installation-requests", authRequired, upload.array("media", 10), async (req,res)=>{
   try{
     const { city, address, googleLink, latitude, longitude, note, paymentMethod, type, countryCode, country } = req.body
-    const finalCountryCode = countryCode || country || req.user.countryCode || "YE"
-    const finalCity = city || req.user.city || "عدن"
-    const { currencyCode, currencySymbol } = getCurrency(finalCountryCode)
+    const finalCountryCode = countryCode || country || req.user.countryCode
+    const countryInfo = getCountry(finalCountryCode)
+    const finalCity = city || req.user.city || countryInfo.cities[0]
+    const currencyCode = req.user.currencyCode || countryInfo.currencyCode
+    const currencySymbol = req.user.currencySymbol || countryInfo.currencySymbol
     const realName = req.user.name
     const realPhone = req.user.phone
     const realEmail = req.user.email || null
@@ -97,6 +105,38 @@ app.post("/api/installation-requests", authRequired, upload.array("media", 10), 
     console.log("✅ طلب جديد:", orderNumber, "من:", realName, realPhone, `(userId:${realUserId})`)
     res.json({ success:true, orderNumber, request })
   }catch(e){ console.error(e); res.status(500).json({ error: e.message }) }
+})
+// الزبون يرسل طلب لفني محدد أو للكل في مدينته - يسحب من القاعدة
+app.post("/api/installation-requests/send", authRequired, async (req,res)=>{
+  try{
+    const { technicianId, target } = req.body
+    const finalCountryCode = req.body.countryCode || req.user.countryCode
+    const countryInfo = getCountry(finalCountryCode)
+    const finalCity = req.body.city || req.user.city || countryInfo.cities[0]
+    const orderNumber = "QF-"+Date.now().toString().slice(-6)
+    const request = await prisma.installationRequest.create({
+      data: {
+        orderNumber,
+        customerName: req.user.name,
+        customerPhone: req.user.phone,
+        customerId: req.user.id,
+        city: finalCity,
+        address: req.body.address,
+        countryCode: finalCountryCode,
+        currencyCode: countryInfo.currencyCode,
+        currencySymbol: countryInfo.currencySymbol,
+        status: "جديد",
+        technicianId: target === "specific" ? technicianId : null,
+        latitude: req.body.latitude ? parseFloat(req.body.latitude) : null,
+        longitude: req.body.longitude ? parseFloat(req.body.longitude) : null,
+        note: req.body.note || null,
+        paymentMethod: req.body.paymentMethod || "كاش",
+        type: req.body.type || "تركيب",
+        media: JSON.stringify(req.body.media || []),
+      }
+    })
+    res.json({ success:true, orderNumber, request })
+  }catch(e){ res.status(500).json({ error: e.message }) }
 })
 
 app.get("/api/requests", async (req,res)=>{ try{ const where = buildScope(req); const rows = await prisma.installationRequest.findMany({ where, orderBy:{ createdAt:"desc" } }); res.json(rows); }catch(e){ res.status(500).json({error:e.message}) } });
@@ -126,6 +166,25 @@ app.put("/api/installation-requests/:id/accept", async (req,res)=>{
   // تحديث عدد شغل الفني
   try{ await prisma.technician.update({ where:{ id: technicianId }, data:{ totalJobs: { increment: 1 }, status: "شغال" }}) }catch{}
   res.json(updated)
+})
+// تغيير الحالة بالترتيب: جديد -> مقبولة -> في الطريق -> وصل -> شغال -> مكتملة
+app.patch("/api/installation-requests/:id/status", async (req,res)=>{
+  try{
+    const { id } = req.params
+    const { status, technicianId } = req.body
+    const allowed = ["جديد","مقبولة","في الطريق","وصل","شغال","مكتملة","ملغية"]
+    if(!allowed.includes(status)) return res.status(400).json({ error: "حالة غير مسموحة" })
+    const data = { status }
+    if(technicianId) data.technicianId = technicianId
+    const updated = await prisma.installationRequest.update({ where:{ id }, data })
+    if(status === "شغال" && technicianId){
+      await prisma.technician.update({ where:{ id: technicianId }, data:{ status: "شغال" } }).catch(()=>{})
+    }
+    if(status === "مكتملة" && technicianId){
+      await prisma.technician.update({ where:{ id: technicianId }, data:{ status: "متاح" } }).catch(()=>{})
+    }
+    res.json(updated)
+  }catch(e){ res.status(500).json({ error: e.message }) }
 })
 
 // ===== 2. كتالوج الابواب والاقفال =====
@@ -218,9 +277,44 @@ app.get("/api/technicians/locations", async (req,res)=>{
   }))
   res.json(fixed)
 })
+// الفنيين القريبين المتاحين في نفس دولة ومدينة الزبون - مرتبين بالأقرب
+app.get("/api/technicians/nearby", async (req,res)=>{
+  try{
+    const { lat, lng, countryCode, city } = req.query
+    const where = { isOnline: true, status: "متاح" }
+    if(countryCode) where.countryCode = String(countryCode)
+    if(city) where.city = String(city)
+    const techs = await prisma.technician.findMany({ where, orderBy:{ rating:"desc" } })
+    const withDist = techs.map(t=>{
+      let d = null
+      if(lat && lng && t.lat && t.lng) d = getDistance(parseFloat(lat), parseFloat(lng), t.lat, t.lng)
+      return { ...t, distance: d !== null ? `${d.toFixed(1)} كم` : "قريب", _d: d ?? 9999 }
+    }).sort((a,b)=> a._d - b._d)
+    res.json(withDist)
+  }catch(e){ res.status(500).json({ error: e.message }) }
+})
+
 // الفني يرسل موقعه كل 30 ثانية
 
-    // مقفول نهائيا: ارسال الموقع ما يغير دولة ولا مدينة ولا عملة
+    // الفني يرسل موقعه كل 30 ثانية - ما يغير دولة ولا مدينة ولا عملة
+app.patch("/api/technicians/:id/location", async (req,res)=>{
+  const { id } = req.params
+  const { lat, lng, latitude, longitude, isAvailable, status } = req.body
+  const finalLat = lat ?? latitude
+  const finalLng = lng ?? longitude
+  try{
+    const updated = await prisma.technician.update({ where:{ id }, data:{
+      lat: finalLat ? parseFloat(finalLat) : undefined,
+      lng: finalLng ? parseFloat(finalLng) : undefined,
+      isOnline: isAvailable !== undefined ? !!isAvailable : undefined,
+      status: status || (isAvailable === false ? "غير متاح" : "متاح"),
+      lastLocationAt: (finalLat && finalLng) ? new Date() : undefined,
+      lastSeenAt: new Date(),
+    }})
+    res.json({ ok:true, technician: { id: updated.id, lat: updated.lat, lng: updated.lng, status: updated.status } })
+  }catch(e){ res.status(500).json({ error: e.message }) }
+})
+
 // تجميد / تنشيط من الأدمن
 app.patch("/api/technicians/:id/status", async (req,res)=>{
   const { id } = req.params
